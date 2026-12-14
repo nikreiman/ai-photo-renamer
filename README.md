@@ -2,7 +2,7 @@ AI Photo Renamer
 ================
 
 The `ai-photo-renamer.py` Python script analyzes photos using AI and renames them to
-have a brief description in the filename. It uses [LM Studio](https://lmstudio.ai/) for
+have a brief description in the filename. It uses [Ollama](https://ollama.com/) for
 the actual AI work, meaning that all processing is done on your local hardware and you
 don't need to worry about usage limits or sending private data to potentially
 untrustworthy third-parties.
@@ -17,10 +17,11 @@ Requirements
 To use `ai-photo-renamer.py`, you'll need the following:
 
 - A Python 3.12+ environment and [`uv`](https://github.com/astral-sh/uv)
-- [LM Studio](https://lmstudio.ai), configured as a [local network
-  server](https://lmstudio.ai/docs/developer/core/server/settings)
-  - A LLM model that supports image identification. By default, the script uses
-    [`qwen3-vl-4b`](https://lmstudio.ai/models/qwen/qwen3-vl-4b)
+- [Ollama](https://ollama.com/), running and serving a model (locally or on the
+  network, controlled via `--ollama-host`)
+  - A vision model that supports image identification. By default, the script uses
+    [`qwen3-vl:4b`](https://ollama.com/library/qwen3-vl), which you can change with
+    `--model`
 
 
 Usage

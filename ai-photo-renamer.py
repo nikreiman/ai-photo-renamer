@@ -1,7 +1,8 @@
 #!/usr/bin/env -S uv run --script
-"""Analyze and rename images with AI using LM Studio."""
+"""Analyze and rename images with AI using Ollama."""
 
 import argparse
+import base64
 import logging
 import os
 import re
@@ -10,7 +11,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-import lmstudio
+import httpx
+import ollama
 import yaml
 from PIL import Image
 from PIL.ExifTags import TAGS
@@ -42,6 +44,15 @@ class PersonNotFoundError(Exception):
         super().__init__(f"Image for '{name}' not found in {people_dir}")
 
 
+# Ollama chat messages are plain dictionaries: {"role": ..., "content": ..., ...}
+ChatMessage = dict[str, object]
+
+
+def encode_image(image_path: Path) -> str:
+    """Base64-encode an image file so it can be sent to the Ollama API."""
+    return base64.b64encode(image_path.read_bytes()).decode("utf-8")
+
+
 @dataclass
 class Configuration:
     """Configuration file for a directory of images."""
@@ -60,17 +71,12 @@ def configure_logging(*, verbose: bool) -> None:
         logging.basicConfig(level=logging.INFO, format=log_format)
 
     muted_loggers = [
-        "AsyncWebsocketHandler",
-        "AsyncWebsocketThread",
-        "ChatResponseEndpoint",
-        "GetOrLoadEndpoint",
         "PIL.TiffImagePlugin",
-        "RemoteCallHandler",
-        "SyncLMStudioWebsocket",
         "asyncio",
         "httpcore.connection",
         "httpcore.http11",
         "httpx",
+        "ollama",
     ]
     for logger in muted_loggers:
         logging.getLogger(logger).setLevel(logging.WARNING)
@@ -79,8 +85,10 @@ def configure_logging(*, verbose: bool) -> None:
 def describe_images(
     image_dir: str,
     output_file: str,
-    model: lmstudio.LLM,
-    base_chat: lmstudio.Chat,
+    client: ollama.Client,
+    model: str,
+    options: dict[str, object],
+    base_messages: list[ChatMessage],
     description: str | None,
     dry_run: bool = False,
 ) -> tuple[int, int, int]:
@@ -105,16 +113,10 @@ def describe_images(
                 skipped_images += 1
                 continue
 
-            chat = base_chat.copy()
+            chat = base_messages.copy()
             filepath = root / file_path
             log.info("Analyzing %s...", file)
             timestamp = get_image_timestamp(str(filepath))
-
-            if dry_run:
-                log.debug("Dry run, would prepare image")
-            else:
-                log.debug("Preparing image...")
-                image_handle = lmstudio.prepare_image(filepath)
 
             user_message = (
                 "Describe this image in 8 words, using the people you were told to "
@@ -129,7 +131,14 @@ def describe_images(
                 )
 
             if not dry_run:
-                chat.add_user_message(user_message, images=[image_handle])
+                log.debug("Preparing image...")
+                chat.append(
+                    {
+                        "role": "user",
+                        "content": user_message,
+                        "images": [encode_image(filepath)],
+                    },
+                )
 
             try:
                 if dry_run:
@@ -137,9 +146,13 @@ def describe_images(
                 else:
                     log.debug("Describing image...")
                     start_time = time.monotonic()
-                    response = model.respond(chat)
+                    response = client.chat(
+                        model=model,
+                        messages=chat,  # type: ignore[arg-type]
+                        options=options,  # type: ignore[arg-type]
+                    )
                     elapsed = time.monotonic() - start_time
-                    image_description = response.content.strip()
+                    image_description = str(response["message"]["content"]).strip()
                     log.info("Description: %s (%.0f seconds)", image_description, elapsed)
                     image_description = sanitize_filename(image_description)
 
@@ -150,10 +163,10 @@ def describe_images(
                         f.write(f'mv -v "{filepath.name}" "{new_filepath.name}"\n')
                 success_images += 1
 
-            except lmstudio.LMStudioTimeoutError:
+            except httpx.TimeoutException:
                 log.warning("Timed out trying to analyze image %s", file)
                 failed_images += 1
-            except lmstudio.LMStudioServerError:
+            except ollama.ResponseError:
                 log.exception("Failed analyzing image: %s", file)
                 failed_images += 1
 
@@ -192,8 +205,10 @@ def get_image_timestamp(image_path: str) -> str:
 def identify_person(
     people_dir: str,
     name: str,
-    model: lmstudio.LLM,
-    chat: lmstudio.Chat,
+    client: ollama.Client,
+    model: str,
+    options: dict[str, object],
+    messages: list[ChatMessage],
     *,
     is_dog: bool,
     dry_run: bool = False,
@@ -206,7 +221,6 @@ def identify_person(
         if not image_path.exists():
             raise PersonNotFoundError(name, people_dir)
 
-    image_handle = lmstudio.prepare_image(image_path)
     user_message_prefix = f"Here is an image of a person named {name}"
     if is_dog:
         user_message_prefix = f"Here is an image of a dog named {name}."
@@ -215,38 +229,66 @@ def identify_person(
         "are ready to recognize them in future image prompts. Keep your response as "
         "brief as possible."
     )
-    chat.add_user_message(user_message, images=[image_handle])
 
     if dry_run:
         log.info("Dry run: would send this message to LLM: %s", user_message)
-    else:
-        start_time = time.monotonic()
-        response = model.respond(chat)
-        elapsed = time.monotonic() - start_time
-        log.info("LLM says: %s (%0.f seconds)", response.content, elapsed)
+        return
+
+    log.debug("Preparing image...")
+    messages.append(
+        {
+            "role": "user",
+            "content": user_message,
+            "images": [encode_image(image_path)],
+        },
+    )
+    start_time = time.monotonic()
+    response = client.chat(
+        model=model,
+        messages=messages,  # type: ignore[arg-type]
+        options=options,  # type: ignore[arg-type]
+    )
+    elapsed = time.monotonic() - start_time
+    assistant_message = str(response["message"]["content"])
+    messages.append({"role": "assistant", "content": assistant_message})
+    log.info("LLM says: %s (%0.f seconds)", assistant_message, elapsed)
 
 
 def main(args: argparse.Namespace) -> None:
     """Run the application's main loop."""
     configure_logging(verbose=args.verbose)
 
-    lmstudio.configure_default_client(f"{args.lm_studio_ip}:{args.lm_studio_port}")
-    lmstudio.set_sync_api_timeout(float(args.timeout))
-    model_config = {"contextLength": args.context_length}
+    client = ollama.Client(
+        host=args.ollama_host,
+        timeout=float(args.timeout),
+    )
+    options: dict[str, object] = {"num_ctx": args.context_length}
     log.info("Connecting to server and loading model %s", args.model)
-    model = lmstudio.llm(args.model, config=model_config)  # noqa[arg-type]
 
-    chat = lmstudio.Chat()
-    chat.add_system_prompt(args.prompt)
+    messages: list[ChatMessage] = [{"role": "system", "content": args.prompt}]
     configuration = parse_configuration(args.image_dir)
 
     for person in configuration.people:
         identify_person(
-            args.people_dir, person, model, chat, is_dog=False, dry_run=args.dry_run
+            args.people_dir,
+            person,
+            client,
+            args.model,
+            options,
+            messages,
+            is_dog=False,
+            dry_run=args.dry_run,
         )
     for dog in configuration.dogs:
         identify_person(
-            args.people_dir, dog, model, chat, is_dog=True, dry_run=args.dry_run
+            args.people_dir,
+            dog,
+            client,
+            args.model,
+            options,
+            messages,
+            is_dog=True,
+            dry_run=args.dry_run,
         )
 
     with Path(args.output).open("w") as f:
@@ -258,8 +300,10 @@ def main(args: argparse.Namespace) -> None:
     success_images, failed_images, skipped_files = describe_images(
         args.image_dir,
         args.output,
-        model,
-        chat,
+        client,
+        args.model,
+        options,
+        messages,
         configuration.description,
         dry_run=args.dry_run,
     )
@@ -284,14 +328,15 @@ def main(args: argparse.Namespace) -> None:
 def parse_args() -> argparse.Namespace:
     """Parse script arguments."""
     parser = argparse.ArgumentParser(
-        description="Analyze and rename images using LM Studio",
+        description="Analyze and rename images using Ollama",
     )
 
     parser.add_argument(
         "-c",
         "--context-length",
-        default=20000,
-        help="Context length to use for model",
+        default=64000,
+        help="Context length (num_ctx) to use for model (default: %(default)s)",
+        type=int,
     )
     parser.add_argument(
         "-n",
@@ -306,21 +351,15 @@ def parse_args() -> argparse.Namespace:
         required=True,
     )
     parser.add_argument(
-        "--lm-studio-ip",
-        default="10.0.0.4",
-        help="IP address of LM Studio server",
-    )
-    parser.add_argument(
-        "--lm-studio-port",
-        default=1234,
-        help="Port number of LM Studio server",
-        type=int,
+        "--ollama-host",
+        default="http://10.0.0.4:11434",
+        help="Host (and optional port) of the Ollama server (default: %(default)s)",
     )
     parser.add_argument(
         "-m",
         "--model",
-        default="qwen/qwen3-vl-4b",
-        help="Model name to load",
+        default="bonsai-2",
+        help="Model name to load (default: %(default)s)",
     )
     parser.add_argument(
         "-o",
@@ -352,7 +391,7 @@ def parse_args() -> argparse.Namespace:
         "-t",
         "--timeout",
         default=300,
-        help="Timeout to use when waiting for a response from LM Studio",
+        help="Timeout to use when waiting for a response from Ollama",
     )
     parser.add_argument(
         "-v",
