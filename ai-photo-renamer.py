@@ -90,6 +90,7 @@ def describe_images(
     options: dict[str, object],
     base_messages: list[ChatMessage],
     description: str | None,
+    max_words: int,
 ) -> tuple[int, int, int]:
     """Describe all images found in the given directory (and subdirectories)."""
     image_extensions = {".jpg", ".jpeg", ".png"}
@@ -118,10 +119,13 @@ def describe_images(
             timestamp = get_image_timestamp(str(filepath))
 
             user_message = (
-                "Describe this image in 8 words, using the people you were told to "
-                "identify. If you don't see any people you were told to identify, then "
-                "disregard this instruction and just describe the general image. In this "
-                "case you don't need to mention that you couldn't identify people."
+                f"Describe this image in at most {max_words} words, using the people "
+                "you were told to identify. This is a strict limit: the description "
+                f"must be at most {max_words} words long, and must never contain more "
+                f"than {max_words} words. If you don't see any people you were told to "
+                "identify, then disregard this instruction and just describe the general "
+                "image. In this case you don't need to mention that you couldn't "
+                "identify people."
             )
             if description:
                 user_message += (
@@ -149,6 +153,12 @@ def describe_images(
                 elapsed = time.monotonic() - start_time
                 image_description = str(response["message"]["content"]).strip()
                 log.info("Description: %s (%.0f seconds)", image_description, elapsed)
+                words = image_description.split()
+                if len(words) > max_words:
+                    log.warning(
+                        "Description has %d>%d words, truncating", len(words), max_words
+                    )
+                    image_description = " ".join(words[:max_words])
                 image_description = sanitize_filename(image_description)
 
                 new_filename = f"{timestamp} - {image_description}{file_path.suffix}"
@@ -293,6 +303,7 @@ def main(args: argparse.Namespace) -> None:
         options,
         messages,
         configuration.description,
+        args.max_words,
     )
     elapsed = int(time.monotonic() - start_time)
     hours, remainder = divmod(elapsed, 3600)
@@ -341,6 +352,12 @@ def parse_args() -> argparse.Namespace:
         "--model",
         default="bonsai-2",
         help="Model name to load (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--max-words",
+        default=8,
+        help="Maximum number of words in image descriptions (default: %(default)s)",
+        type=int,
     )
     parser.add_argument(
         "-o",
