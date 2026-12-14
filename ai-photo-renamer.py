@@ -90,7 +90,6 @@ def describe_images(
     options: dict[str, object],
     base_messages: list[ChatMessage],
     description: str | None,
-    dry_run: bool = False,
 ) -> tuple[int, int, int]:
     """Describe all images found in the given directory (and subdirectories)."""
     image_extensions = {".jpg", ".jpeg", ".png"}
@@ -130,37 +129,33 @@ def describe_images(
                     f"{description}"
                 )
 
-            if not dry_run:
-                log.debug("Preparing image...")
-                chat.append(
-                    {
-                        "role": "user",
-                        "content": user_message,
-                        "images": [encode_image(filepath)],
-                    },
-                )
+            log.debug("Preparing image...")
+            chat.append(
+                {
+                    "role": "user",
+                    "content": user_message,
+                    "images": [encode_image(filepath)],
+                },
+            )
 
             try:
-                if dry_run:
-                    log.info("Dry run: would send this message to LLM: %s", user_message)
-                else:
-                    log.debug("Describing image...")
-                    start_time = time.monotonic()
-                    response = client.chat(
-                        model=model,
-                        messages=chat,  # type: ignore[arg-type]
-                        options=options,  # type: ignore[arg-type]
-                    )
-                    elapsed = time.monotonic() - start_time
-                    image_description = str(response["message"]["content"]).strip()
-                    log.info("Description: %s (%.0f seconds)", image_description, elapsed)
-                    image_description = sanitize_filename(image_description)
+                log.debug("Describing image...")
+                start_time = time.monotonic()
+                response = client.chat(
+                    model=model,
+                    messages=chat,  # type: ignore[arg-type]
+                    options=options,  # type: ignore[arg-type]
+                )
+                elapsed = time.monotonic() - start_time
+                image_description = str(response["message"]["content"]).strip()
+                log.info("Description: %s (%.0f seconds)", image_description, elapsed)
+                image_description = sanitize_filename(image_description)
 
-                    new_filename = f"{timestamp} - {image_description}{file_path.suffix}"
-                    new_filepath = root / Path(new_filename)
+                new_filename = f"{timestamp} - {image_description}{file_path.suffix}"
+                new_filepath = root / Path(new_filename)
 
-                    with Path(output_file).open("a+") as f:
-                        f.write(f'mv -v "{filepath.name}" "{new_filepath.name}"\n')
+                with Path(output_file).open("a+") as f:
+                    f.write(f'mv -v "{filepath.name}" "{new_filepath.name}"\n')
                 success_images += 1
 
             except httpx.TimeoutException:
@@ -211,7 +206,6 @@ def identify_person(
     messages: list[ChatMessage],
     *,
     is_dog: bool,
-    dry_run: bool = False,
 ) -> None:
     """Tell the LLM to identify a given person based on their image."""
     log.info("Identifying %s: %s", "dog" if is_dog else "person", name)
@@ -229,10 +223,6 @@ def identify_person(
         "are ready to recognize them in future image prompts. Keep your response as "
         "brief as possible."
     )
-
-    if dry_run:
-        log.info("Dry run: would send this message to LLM: %s", user_message)
-        return
 
     log.debug("Preparing image...")
     messages.append(
@@ -277,7 +267,6 @@ def main(args: argparse.Namespace) -> None:
             options,
             messages,
             is_dog=False,
-            dry_run=args.dry_run,
         )
     for dog in configuration.dogs:
         identify_person(
@@ -288,7 +277,6 @@ def main(args: argparse.Namespace) -> None:
             options,
             messages,
             is_dog=True,
-            dry_run=args.dry_run,
         )
 
     with Path(args.output).open("w") as f:
@@ -305,7 +293,6 @@ def main(args: argparse.Namespace) -> None:
         options,
         messages,
         configuration.description,
-        dry_run=args.dry_run,
     )
     elapsed = int(time.monotonic() - start_time)
     hours, remainder = divmod(elapsed, 3600)
@@ -337,12 +324,6 @@ def parse_args() -> argparse.Namespace:
         default=64000,
         help="Context length (num_ctx) to use for model (default: %(default)s)",
         type=int,
-    )
-    parser.add_argument(
-        "-n",
-        "--dry-run",
-        action="store_true",
-        help="Simulate what actions would be taken without actually running them",
     )
     parser.add_argument(
         "-i",
