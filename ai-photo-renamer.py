@@ -407,7 +407,7 @@ def parse_args() -> argparse.Namespace:
 
 def parse_configuration(image_dir: str) -> Configuration:
     """Parse a configuration file from the image directory."""
-    config_path = Path(image_dir) / ".analyze.yml"
+    config_path = Path(image_dir) / "analyze.yml"
     if not config_path.exists():
         raise ConfigFileNotFoundError(str(config_path))
 
