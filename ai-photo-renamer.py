@@ -267,6 +267,7 @@ def main(args: argparse.Namespace) -> None:
 
     messages: list[ChatMessage] = [{"role": "system", "content": args.prompt}]
     configuration = parse_configuration(args.image_dir)
+    log.info("Using description: %s", configuration.description)
 
     for person in configuration.people:
         identify_person(
@@ -407,9 +408,11 @@ def parse_args() -> argparse.Namespace:
 
 def parse_configuration(image_dir: str) -> Configuration:
     """Parse a configuration file from the image directory."""
-    config_path = Path(image_dir) / "analyze.yml"
+    image_path = Path(image_dir)
+    config_path = image_path / "analyze.yml"
     if not config_path.exists():
-        raise ConfigFileNotFoundError(str(config_path))
+        log.warning("Configuration file not found at %s, using defaults", config_path)
+        return Configuration(description=image_path.name, people=[], dogs=[])
 
     with config_path.open() as f:
         data = yaml.safe_load(f)
