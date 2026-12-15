@@ -129,8 +129,7 @@ def describe_images(
             )
             if description:
                 user_message += (
-                    " It may also help you to know this about the image: "
-                    f"{description}"
+                    f" It may also help you to know this about the image: {description}"
                 )
 
             log.debug("Preparing image...")
@@ -156,7 +155,7 @@ def describe_images(
                 words = image_description.split()
                 if len(words) > max_words:
                     log.warning(
-                        "Description has %d>%d words, truncating", len(words), max_words
+                        "Description has %d>%d words, truncating", len(words), max_words,
                     )
                     image_description = " ".join(words[:max_words])
                 image_description = sanitize_filename(image_description)
@@ -258,10 +257,7 @@ def main(args: argparse.Namespace) -> None:
     """Run the application's main loop."""
     configure_logging(verbose=args.verbose)
 
-    client = ollama.Client(
-        host=args.ollama_host,
-        timeout=float(args.timeout),
-    )
+    client = ollama.Client(host=args.ollama_host, timeout=float(args.timeout))
     options: dict[str, object] = {"num_ctx": args.context_length}
     log.info("Connecting to server and loading model %s", args.model)
 
