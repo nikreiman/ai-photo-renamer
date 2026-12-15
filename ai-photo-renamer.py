@@ -82,9 +82,30 @@ def configure_logging(*, verbose: bool) -> None:
         logging.getLogger(logger).setLevel(logging.WARNING)
 
 
-def describe_images(
-    image_dir: str,
-    output_file: str,
+def get_directories(root: str) -> list[Path]:
+    """Get the root directory plus any subdirectories that have a configuration file.
+
+    This is used when recursing through subdirectories: only directories that contain
+    an `analyze.yml` file will be processed, while the root directory is always
+    processed (since it is the directory that was explicitly requested).
+    """
+    directories: list[Path] = []
+    for dirpath, _, files in os.walk(root):
+        if dirpath == root:
+            continue
+        if Path(dirpath).is_dir():
+            if "analyze.yml" in files:
+                log.info("Found analyze.yml in %s", dirpath)
+                directories.append(Path(dirpath).absolute())
+            else:
+                log.warning("No analyze.yml file found in %s, skipping", dirpath)
+    return sorted(directories)
+
+
+def describe_directory(
+    directory: Path,
+    script_path: Path,
+    *,
     client: ollama.Client,
     model: str,
     options: dict[str, object],
@@ -101,7 +122,12 @@ def describe_images(
     failed_images = 0
     skipped_images = 0
 
-    for root, _, files in os.walk(image_dir):
+    with script_path.open("w") as f:
+        f.write("#!/bin/sh\n")
+    script_path.chmod(0o755)
+    log.info("Generated script: %s", script_path)
+
+    for root, _, files in os.walk(directory):
         for file in sorted(files):
             file_path = Path(file)
             if file_path.suffix.lower() not in image_extensions:
@@ -155,7 +181,9 @@ def describe_images(
                 words = image_description.split()
                 if len(words) > max_words:
                     log.warning(
-                        "Description has %d>%d words, truncating", len(words), max_words,
+                        "Description has %d>%d words, truncating",
+                        len(words),
+                        max_words,
                     )
                     image_description = " ".join(words[:max_words])
                 image_description = sanitize_filename(image_description)
@@ -163,7 +191,7 @@ def describe_images(
                 new_filename = f"{timestamp} - {image_description}{file_path.suffix}"
                 new_filepath = root / Path(new_filename)
 
-                with Path(output_file).open("a+") as f:
+                with Path(script_path).open("a+") as f:
                     f.write(f'mv -v "{filepath.name}" "{new_filepath.name}"\n')
                 success_images += 1
 
@@ -286,22 +314,43 @@ def main(args: argparse.Namespace) -> None:
             is_dog=True,
         )
 
-    with Path(args.output).open("w") as f:
-        f.write("#!/bin/sh\n")
-    Path(args.output).chmod(0o755)
-    log.info("Generated script: %s", args.output)
+    # Determine which directories to process and where to write the output shell scripts.
+    # When ``--recurse`` is used, an individual ``rename.sh`` (or the name provided in
+    # args.output) is created inside each directory that contains an ``analyze.yml`` file.
+    # When the flag is not set, a single script is written in the root ``image_dir`` as
+    # before.
+    image_dirs: list[Path] = []
+    output_name = args.output or "rename.sh"
 
+    if args.recurse:
+        log.info("Recursing through subdirectories of %s", args.image_dir)
+        image_dirs = get_directories(args.image_dir)
+    else:
+        image_dirs.append(args.image_dir)
+
+    log.info("Will process photos in directories: %s", image_dirs)
+
+    # Run the description process for each directory separately so that
+    # each script receives the commands for its own images.
     start_time = time.monotonic()
-    success_images, failed_images, skipped_files = describe_images(
-        args.image_dir,
-        args.output,
-        client,
-        args.model,
-        options,
-        messages,
-        configuration.description,
-        args.max_words,
-    )
+    total_success, total_failed, total_skipped = 0, 0, 0
+    for directory in image_dirs:
+        # Use the corresponding script path as the output file for this directory.
+        script_path = directory / output_name
+        succ, fail, skip = describe_directory(
+            directory,
+            script_path,
+            client=client,
+            model=args.model,
+            options=options,
+            base_messages=messages,
+            description=configuration.description,
+            max_words=args.max_words,
+        )
+        total_success += succ
+        total_failed += fail
+        total_skipped += skip
+
     elapsed = int(time.monotonic() - start_time)
     hours, remainder = divmod(elapsed, 3600)
     minutes, seconds = divmod(remainder, 60)
@@ -313,11 +362,20 @@ def main(args: argparse.Namespace) -> None:
     parts.append(f"{seconds}s")
     log.info(
         "Analyzed %d files (%d failed, %d skipped), %s",
-        success_images,
-        failed_images,
-        skipped_files,
+        total_success,
+        total_failed,
+        total_skipped,
         " ".join(parts),
     )
+    elapsed = int(time.monotonic() - start_time)
+    hours, remainder = divmod(elapsed, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    parts = []
+    if hours:
+        parts.append(f"{hours}h")
+    if minutes:
+        parts.append(f"{minutes}m")
+    parts.append(f"{seconds}s")
 
 
 def parse_args() -> argparse.Namespace:
@@ -340,6 +398,14 @@ def parse_args() -> argparse.Namespace:
         required=True,
     )
     parser.add_argument(
+        "--recurse",
+        action="store_true",
+        help=(
+            "Recursively analyze subdirectories, only processing those that contain an "
+            "`analyze.yml` file"
+        ),
+    )
+    parser.add_argument(
         "--ollama-host",
         default="http://10.0.0.4:11434",
         help="Host (and optional port) of the Ollama server (default: %(default)s)",
@@ -359,10 +425,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "-o",
         "--output",
-        help=(
-            "Path to output shell script (will use `rename.sh` under --image-dir by "
-            "default)"
-        ),
+        default="rename.sh",
+        help="Path to output shell script (default: %(default)s)",
     )
     parser.add_argument(
         "-p",
@@ -395,11 +459,7 @@ def parse_args() -> argparse.Namespace:
         help="Print verbose output",
     )
 
-    args = parser.parse_args()
-    if not args.output:
-        args.output = Path(args.image_dir) / "rename.sh"
-
-    return args
+    return parser.parse_args()
 
 
 def parse_configuration(image_dir: str) -> Configuration:
